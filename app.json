@@ -1,0 +1,37 @@
+{
+  "expo": {
+    "name": "Mood Map",
+    "slug": "mood-app",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "moodapp",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "com.fabian.moodapp",
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION"
+      ]
+    },
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.fabian.moodapp",
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Mood Map uses your approximate location once when you submit a mood, then stores only an obscured area."
+      }
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Mood Map uses your approximate location once when you submit a mood, then stores only an obscured area."
+        }
+      ],
+      "@maplibre/maplibre-react-native"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

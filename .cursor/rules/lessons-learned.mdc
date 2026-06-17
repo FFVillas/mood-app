@@ -1,0 +1,66 @@
+---
+description: Known pitfalls and hard-won lessons for the mood-app project. Apply these before writing code, editing packages, or running installs.
+globs: ["**/*"]
+alwaysApply: true
+---
+
+# Mood App — Lessons Learned
+
+## Dependency Management
+
+- **Always delete `package-lock.json` and `node_modules` before a clean install when changing pinned versions.** Stale lockfiles cause confusing ERESOLVE errors even after fixing `package.json`.
+- **Never use broad `^` ranges for version-sensitive pairs.** Pin exact versions for: `react`, `react-dom`, `react-native`, `react-test-renderer`, `react-native-reanimated`, `react-native-worklets`. Use Expo's SDK matrix.
+- **Expo SDK 55 exact version pairs:**
+  - `react: 19.2.0` + `react-dom: 19.2.0` + `react-test-renderer: 19.2.0`
+  - `react-native: 0.83.6`
+  - `react-native-reanimated: 4.2.1` + `react-native-worklets: 0.7.4` (must match exactly — different minor = peer conflict)
+  - `@shopify/react-native-skia: 2.4.18`
+  - `jest: ~29.7.0` + `@types/jest: 29.5.14` (Expo SDK 55 expects Jest 29, not 30)
+- **`expo-router` requires `expo-constants` and `expo-linking` as direct dependencies.** Add them explicitly or `expo doctor` will flag missing peer deps.
+- **Pin `expo-font: ^55.0.8` explicitly** to prevent npm from hoisting `expo-font@56` from a transitive dependency.
+- **Run `npx expo-doctor` after every install.** Fix all errors before building. Warnings are OK; errors are not.
+- **Do not delete `babel.config.js` if you're on Expo SDK 55.** `babel-preset-expo` handles Reanimated/Worklets plugin automatically. Do not add `react-native-reanimated/plugin` manually.
+
+## app.json Config
+
+- **Remove `newArchEnabled` from `app.json`** — Expo SDK 55 enforces New Architecture; the flag is invalid and `expo doctor` will reject it.
+- **Remove `android.edgeToEdgeEnabled`** from `app.json` — also invalid in SDK 55 schema.
+
+## Jest / Testing
+
+- **Native modules crash Jest.** AsyncStorage and expo-crypto both need mocks. Use `moduleNameMapper` in `jest.config.js`. The official AsyncStorage `jest/build/index.js` path does not exist in all versions — write a local in-memory mock at `__mocks__/@react-native-async-storage/async-storage.js` instead.
+- **Verify cluster cell math before writing tests.** The grid bucket uses `floor((lat + 90) / cellSizeDeg)`. Two nearby points can straddle a cell boundary even if they look close. Calculate manually: metro bucket is 1.25°, so lat `1.2` and `1.45` land in different cells (72 vs 73). Always verify with the formula before asserting `toHaveLength(1)`.
+- **Tests that only test pure functions should not import files with native module side effects** at the top level. If `lib/storage.ts` imports AsyncStorage globally, the whole test suite fails to load even if the test doesn't call storage functions.
+
+## MapLibre
+
+- **MapLibre v11 requires Expo dev build.** It does not work with plain Expo Go.
+- **MapLibre v11 requires React Native New Architecture.** Cannot be used with legacy architecture.
+- **The `mapStyle` prop replaces the old `styleURL` prop** in MapLibre v11.
+- **Use `mapRef.current.project([lon, lat])` for geo→screen projection** in v11 (not `getPointInView`). The return value may be `{x, y}` or `[x, y]` — handle both.
+- **Always set `flex: 1` on the `Map` component and its parent `View`.** Missing flex causes the map to render at zero height with no visible error.
+- **Read `event.nativeEvent.zoom` SYNCHRONOUSLY at the top of `onRegionDidChange`.** The handler is often `async` (it `await`s `project()`), but the synthetic event is recycled after the synchronous portion runs, so `event.nativeEvent` becomes `null` by the time an `await` resolves. Symptoms: a flood of `Cannot read property 'zoom' of null` + "synthetic event is reused" errors on every pan/zoom, AND clusters never re-cluster (because `onZoomChange` never fires past the crash). Capture the zoom into a local first, then `await`.
+
+## Native Build (local.properties / keystore)
+
+- **`android/local.properties` is gitignored and is NOT recreated by `expo prebuild --clean`.** A missing one yields `SDK location not found. Define a valid SDK location with an ANDROID_HOME...`. Recreate it with `sdk.dir=C:/Users/<user>/AppData/Local/Android/Sdk` after every clean prebuild, or set `ANDROID_HOME` permanently to avoid the file entirely.
+- **`android/app/debug.keystore` is also not committed.** `app/build.gradle` signs debug builds with it; if absent the build fails after the SDK is found. Generate once: `keytool -genkey -v -keystore android/app/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"`.
+
+## Clustering
+
+- **Cluster only privacy-obscured entries, never raw GPS points.**
+- **Snap a cluster's display position to the centroid of its DENSEST sub-cell, not the arithmetic mean of all members.** At low zoom the coarse cell can be ~660 km (6°), so two distant groups in one cell (e.g. Sumatra + the Malay peninsula) average out to a point in the ocean between them. Sub-divide each coarse cell (`SUBCELL_DIVISIONS`), pick the sub-cell with the most entries, and use its centroid — this keeps the marker on land where the data concentrates. Counts/score still aggregate over the whole coarse cell.
+- **Fixed-pixel bubble radius is intentional and unavoidable.** A cluster bubble has a constant on-screen px size, so when zoomed out it visually covers far more ground than its source area (a Singapore bubble can overlap Malaysia). This is standard cluster-bubble behavior (supercluster/Mapbox do the same); the alternative — geographic-sized circles — makes clusters invisible when zoomed out. Tune `minVisualRadiusPx`/`maxVisualRadiusPx` per bucket if it feels too heavy, but it cannot be fully "solved".
+- **Cell keys must use shifted coordinates**: `floor((lat + 90) / cellSize)` and `floor((lon + 180) / cellSize)`. Without the shift, negative lat/lon near zero produces inconsistent cell boundaries.
+- **`MoodCluster[]` is the single shared output shape** for both MapLibre circles and Skia metaballs. Never pass raw entries to the render layer.
+
+## Skia Metaballs
+
+- **For smooth color blending across merging blobs, use a SINGLE `Group` layer**, not one layer per mood group. Color each `Circle` with a continuous scale (`moodScoreToColor`, red→amber→green). The blur mixes neighbouring colors in the overlap "neck" while the alpha-only threshold matrix keeps the silhouette crisp. Splitting good/bad into two separate layers makes the blobs hard-edged green vs red with no transition.
+- **The `THRESHOLD_MATRIX` RGB rows must stay identity** (only the alpha row ramps). If you touch the RGB rows, the color blend between differently-scored blobs breaks.
+- **Keep `BLUR` moderate relative to the smallest cluster `radiusPx`.** If blur ≳ the min radius (e.g. blur 28 vs radius 18), a lone small blob's blurred core falls below the alpha threshold and disappears — so the cluster only shows in the MapLibre circle layer while panning, then vanishes when idle. Rule of thumb: `BLUR ≲ minVisualRadiusPx`. Lowering the threshold cut (e.g. `40,-16` ≈ cut 0.4 instead of `56,-28` ≈ cut 0.5) also helps small blobs survive at the cost of slightly softer necks.
+- **Apply metaball opacity on an OUTER `Group` that wraps the `layer` Group**, not on the circles or the layer paint. The inner layer Group composites the full-alpha metaball (preserving the neck), then the outer `opacity` makes the whole bitmap translucent. Fading the circles before the blur changes the neck geometry. Match the opacity to the MapLibre `circle-opacity` (~0.72) so the idle (metaball) and panning (circle) states look consistent and the map stays visible behind.
+- **Historical note (superseded):** an earlier version used two layers (one per mood) each with its own `Paint` — that avoids sharing a Paint object across Groups, but it also prevents color blending. Prefer the single-layer approach above unless you specifically want a hard good/bad split.
+- **Hide the Skia layer while the map is panning.** Only project clusters and show metaballs when `onRegionDidChange` fires (map is idle). Projecting during movement causes stale positions.
+- **`Group layer={paint}` composites to an offscreen bitmap first**, then applies blur + color matrix. This is what creates the neck between overlapping circles. It only works correctly if the Paint is created as a child of Group, not a sibling.
+- **Add a `showDebug` prop to `MetaballOverlay`** that renders white dots at raw cluster centers. This is the fastest way to diagnose projection mismatches.
